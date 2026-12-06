@@ -6,7 +6,23 @@
 // No real call to anyone but Brandon without his explicit go — product flows
 // call only users who opted into the product.
 
-import { createEnvelope, verifyChain, type Envelope, type ReceiptType, type Check } from './core';
+import { createEnvelope, verifyChain, RECEIPT_VERSION, type Envelope, type ReceiptType, type Check } from './core';
+import { authCheck, rateLimited, validateTwilioWebhook, type RateKind } from './auth';
+// Leg E (P1): strongly-consistent single writer — one Durable Object per
+// record key. See src/single-writer.ts for the design (DO vs D1) and the
+// audit §3 finding: the guard alone does NOT close the race (KV lag makes
+// the re-read hit the same stale replica as the load), so mutations run
+// under a DO lease and commit through the DO. guardSave stays as
+// defense-in-depth only. With no SINGLE_WRITER binding the helpers degrade
+// to the old KV-guard behavior (unit tests, local dev) — never in production.
+import {
+  SingleWriter,
+  acquireRecord,
+  commitRecord,
+  readRecord,
+  releaseRecord,
+} from './single-writer';
+export { SingleWriter };
 import {
   PRINCIPLES,
   publicScenarios,
@@ -20,6 +36,14 @@ import {
 interface Env {
   KV: KVNamespace;
   TWILIO_CALLER_KEY?: string;
+  // Leg F: shared inbound bearer secret (dashboard Worker secret, never in
+  // code). Required on every protected route — fail closed when unset.
+  INBOUND_API_KEY?: string;
+  // Leg E (P1): Durable Object single writer — one DO per record key.
+  // Optional in the type so unit tests / local dev without the binding run
+  // in degraded KV-guard mode (see single-writer.ts); production ALWAYS
+  // has it (wrangler.toml declares the binding).
+  SINGLE_WRITER?: DurableObjectNamespace;
 }
 
 const BRANDON_NUMBER = '+15613378933';
@@ -55,6 +79,10 @@ interface CloseState {
   termSheetDigest: string | null;
   termSheetSource: string | null;
   externalChainVerified: boolean;
+  // Set only when the close was seeded by a DreamConnect handoff
+  // (POST /handoff, FP-3): the intro it came from + its receipt digest.
+  handoffIntroId: string | null;
+  handoffDigest: string | null;
 }
 
 function json(data: unknown, status = 200): Response {
@@ -72,6 +100,12 @@ const HEX64 = /^[a-f0-9]{64}$/;
 const E164 = /^\+\d{10,15}$/;
 
 async function loadClose(env: Env, id: string): Promise<CloseState | null> {
+  // Leg E (P1): DO-first, KV-fallback. The DO holds the authoritative
+  // state once any mutation has committed through it; KV is the replica
+  // (and the only copy for records created before the DO existed — the
+  // first lock on a record seeds the DO from KV, so no migration).
+  const v = await readRecord(env, `close:${id}`);
+  if (v !== null) return JSON.parse(v) as CloseState;
   const raw = await env.KV.get(`close:${id}`);
   return raw ? (JSON.parse(raw) as CloseState) : null;
 }
@@ -152,8 +186,146 @@ async function appendEnvelope(
 }
 
 async function getMastery(env: Env): Promise<MasteryRecord | null> {
+  // Leg E (P1): DO-first, KV-fallback (same seeding rule as loadClose).
+  const v = await readRecord(env, 'mastery');
+  if (v !== null) return JSON.parse(v) as MasteryRecord;
   const raw = await env.KV.get('mastery');
   return raw ? (JSON.parse(raw) as MasteryRecord) : null;
+}
+
+// Same witness idea as guardSave, for the single `mastery` key (no chain
+// head): the stored record's raw JSON is the witness. Save only if the
+// stored JSON still equals what we read; if it already equals our record,
+// our write landed; otherwise rebase and redo on the fresh record.
+//
+// Leg E (P1): defense-in-depth only — the guard's re-read hits the same
+// stale KV replica as the load, so it cannot close the race (audit §3).
+// Mutations run under a Durable Object lease; the guard's commit closure
+// writes through the DO. With no SINGLE_WRITER binding the commit is a
+// direct KV put (degraded mode — see single-writer.ts).
+async function guardSaveMastery(
+  env: Env,
+  record: MasteryRecord,
+  prevRaw: string | null,
+  commit?: (raw: string) => Promise<boolean>,
+): Promise<{ status: 'saved' | 'already' | 'rebase'; record?: MasteryRecord }> {
+  const raw = await getMasteryRaw(env).then((r) => r.raw);
+  if (raw === prevRaw) {
+    const ok = commit ? await commit(JSON.stringify(record)) : await env.KV.put('mastery', JSON.stringify(record)).then(() => true);
+    if (ok) return { status: 'saved' };
+    return { status: 'rebase', record: (await getMasteryRaw(env)).record ?? undefined };
+  }
+  if (raw === JSON.stringify(record)) return { status: 'already', record: JSON.parse(raw) as MasteryRecord };
+  return { status: 'rebase', record: raw ? (JSON.parse(raw) as MasteryRecord) : undefined };
+}
+
+async function getMasteryRaw(env: Env): Promise<{ raw: string | null; record: MasteryRecord | null }> {
+  // Leg E (P1): DO-backed read — the re-read must see the authoritative
+  // value, not a stale KV replica.
+  const v = await readRecord(env, 'mastery');
+  const raw = v !== null ? v : await env.KV.get('mastery');
+  return { raw, record: raw ? (JSON.parse(raw) as MasteryRecord) : null };
+}
+
+// ---------------------------------------------------------------------------
+// DreamConnect handoff (FP-3, 2026-12-06)
+// POST /handoff accepts dreamconnect.handoff.v1 — the payload DreamConnect
+// has sent since v0.1.0 to a receiver that did not exist (live 404s, still
+// marked handed-off sender-side). Validation mirrors the sender's
+// handoffPayload() shape (dreamconnect-v01/src/core.ts): public facts +
+// scores only, never private positions or contacts. The handoff is recorded
+// as a dreamclose.receipt.v1 envelope ('close.handoff_received', genesis of
+// the new close's chain) AND seeds the close pipeline: the intro becomes an
+// open close candidate (seller = agent, buyer = user, scope from the public
+// facts), not a dead letter. Seeding deliberately bypasses the mastery gate
+// — it is a system-seeded candidate, not a human-created close — and the
+// close is marked by handoffIntroId/handoffDigest so its origin is visible.
+// Price comes from agent.priceMin, else the user's budget; when neither
+// exists the price is 0 with priceTbd: true (deposits cannot be recorded
+// until a priced terms step lands — a follow-up, not papered over).
+// Re-sending the same introId with the same introHeadDigest is idempotent.
+// ---------------------------------------------------------------------------
+const HANDOFF_VERSION = 'dreamconnect.handoff.v1';
+
+interface HandoffPayload {
+  product: string;
+  handoffVersion: string;
+  target: string;
+  introId: string;
+  introHeadDigest: string | null;
+  agent: { id: string; name: string; offers: string[]; priceMin: number | null; priceModel: string | null };
+  user: { id: string; name: string; needKeywords: string[]; budgetMin: number | null; budgetMax: number | null };
+  scores: { preFilter: number; judgeAgent: number; judgeUser: number };
+}
+
+interface HandoffRecord {
+  introId: string;
+  target: 'dreamclose';
+  closeId: string;
+  payload: HandoffPayload;
+  receiptDigest: string;
+  receivedAt: string;
+}
+
+const handoffKey = (introId: string) => `handoff:${introId}`;
+
+function validateHandoffPayload(body: unknown): { ok: true; payload: HandoffPayload } | { ok: false; error: string } {
+  if (!body || typeof body !== 'object') return { ok: false, error: 'need a dreamconnect.handoff.v1 JSON body' };
+  const b = body as Record<string, unknown>;
+  if (b.handoffVersion !== HANDOFF_VERSION) return { ok: false, error: `handoffVersion must be ${HANDOFF_VERSION}` };
+  if (b.target !== 'dreamclose') return { ok: false, error: 'target must be "dreamclose" for this service' };
+  if (!b.introId || typeof b.introId !== 'string' || !b.introId.trim()) return { ok: false, error: 'introId is required' };
+  if (!(b.introHeadDigest === null || (typeof b.introHeadDigest === 'string' && HEX64.test(b.introHeadDigest)))) {
+    return { ok: false, error: 'introHeadDigest must be 64 lowercase hex or null' };
+  }
+  const agent = b.agent as Record<string, unknown> | undefined;
+  const user = b.user as Record<string, unknown> | undefined;
+  if (!agent || typeof agent.id !== 'string' || !agent.id.trim() || typeof agent.name !== 'string' || !agent.name.trim()) return { ok: false, error: 'agent { id, name } is required' };
+  if (!user || typeof user.id !== 'string' || !user.id.trim() || typeof user.name !== 'string' || !user.name.trim()) return { ok: false, error: 'user { id, name } is required' };
+  const scores = b.scores as Record<string, unknown> | undefined;
+  const num = (x: unknown) => typeof x === 'number' && Number.isFinite(x);
+  if (!scores || !num(scores.preFilter) || !num(scores.judgeAgent) || !num(scores.judgeUser)) {
+    return { ok: false, error: 'scores { preFilter, judgeAgent, judgeUser } must all be numbers' };
+  }
+  const strArr = (x: unknown) => x === undefined || (Array.isArray(x) && x.every((i) => typeof i === 'string'));
+  const numOrNull = (x: unknown) => x === undefined || x === null || num(x);
+  if (!strArr(agent.offers) || !strArr(user.needKeywords) || !numOrNull(agent.priceMin) || !numOrNull(user.budgetMin) || !numOrNull(user.budgetMax)) {
+    return { ok: false, error: 'agent.offers / user.needKeywords must be string arrays; price/budget fields must be numbers or null' };
+  }
+  return {
+    ok: true,
+    payload: {
+      product: typeof b.product === 'string' ? b.product : 'dreamconnect',
+      handoffVersion: HANDOFF_VERSION,
+      target: 'dreamclose',
+      introId: b.introId as string,
+      introHeadDigest: b.introHeadDigest as string | null,
+      agent: {
+        id: agent.id as string,
+        name: agent.name as string,
+        offers: (agent.offers as string[] | undefined) ?? [],
+        priceMin: (agent.priceMin as number | null | undefined) ?? null,
+        priceModel: (agent.priceModel as string | null | undefined) ?? null,
+      },
+      user: {
+        id: user.id as string,
+        name: user.name as string,
+        needKeywords: (user.needKeywords as string[] | undefined) ?? [],
+        budgetMin: (user.budgetMin as number | null | undefined) ?? null,
+        budgetMax: (user.budgetMax as number | null | undefined) ?? null,
+      },
+      scores: {
+        preFilter: scores.preFilter as number,
+        judgeAgent: scores.judgeAgent as number,
+        judgeUser: scores.judgeUser as number,
+      },
+    },
+  };
+}
+
+async function getHandoff(env: Env, introId: string): Promise<HandoffRecord | null> {
+  const raw = await env.KV.get(handoffKey(introId));
+  return raw ? (JSON.parse(raw) as HandoffRecord) : null;
 }
 
 async function countCompletedCloses(env: Env): Promise<number> {
@@ -198,21 +370,31 @@ function checklistMissing(state: CloseState, step: ChecklistStep): string[] {
 // already carries our envelope, our save already landed. Otherwise the
 // chain advanced under us — do not save; the caller redoes the op on the
 // fresh state (the orphaned envelope key stays in KV, unreferenced).
+//
+// Leg E (P1): defense-in-depth ONLY — the guard does NOT close the race.
+// Its re-read hits the same stale KV replica as the load, so the witness
+// check passes spuriously (audit §3: deposit_1 and build returned ok:true
+// and were silently overwritten). Mutations run under a Durable Object
+// lease (mutateClose); the guard's commit closure writes through the DO.
+// With no SINGLE_WRITER binding the commit is a direct KV put (degraded).
 async function guardSave(
   env: Env,
   state: CloseState,
   parentDigest: string | null,
   ourDigest: string,
+  commit?: (state: CloseState) => Promise<boolean>,
 ): Promise<{ status: 'saved' | 'already' | 'rebase'; state?: CloseState }> {
   const fresh = await loadClose(env, state.id);
   if (!fresh) {
-    await saveClose(env, state);
-    return { status: 'saved' };
+    const ok = commit ? await commit(state) : await saveClose(env, state).then(() => true);
+    if (ok) return { status: 'saved' };
+    return { status: 'rebase' };
   }
   if (fresh.envelopes.includes(ourDigest)) return { status: 'already', state: fresh };
   if (fresh.headDigest === parentDigest) {
-    await saveClose(env, state);
-    return { status: 'saved' };
+    const ok = commit ? await commit(state) : await saveClose(env, state).then(() => true);
+    if (ok) return { status: 'saved' };
+    return { status: 'rebase', state: fresh };
   }
   return { status: 'rebase', state: fresh };
 }
@@ -224,11 +406,25 @@ type OpResult =
       parentDigest: string | null;
       envlp: Envelope;
       buildResponse: (finalState: CloseState) => Promise<Response>;
+      // Runs only after the guarded close save lands. A plain KV.put inside
+      // the op fires before the guard decision — on a rebase the close save
+      // is discarded but the put already happened. Anything that must only
+      // happen when the close save lands belongs here.
+      afterSave?: (finalState: CloseState) => Promise<void>;
     };
 
 // Run a close mutation with a guarded save, redoing the op on fresh state
 // when the chain advanced under us. Precondition errors (409/400) return
 // as-is — only the save is retried.
+//
+// Leg E (P1): the mutation runs under the Durable Object single-writer
+// lease for `close:<id>` (see src/single-writer.ts). The lock holder is
+// the only writer for the record, so the state it seeded from the lock
+// (DO value, or KV when the DO never held the record) cannot be clobbered
+// by a concurrent mutation. The guard stays as defense-in-depth; a lock
+// that cannot be acquired in 5 tries is a retryable 409. The lease is
+// released in `finally` — including on rebase, so the next attempt
+// re-acquires and re-seeds from the authoritative value.
 async function mutateClose(
   env: Env,
   id: string,
@@ -236,21 +432,38 @@ async function mutateClose(
   op: (state: CloseState, host: string) => Promise<OpResult>,
 ): Promise<Response> {
   for (let attempt = 0; attempt < 3; attempt++) {
-    const loaded = await loadClose(env, id);
-    if (!loaded) return err('close not found', 404);
-    const out = await op(loaded, host);
-    if ('error' in out) return out.error;
-    const g = await guardSave(env, out.state, out.parentDigest, out.envlp.envelopeDigest);
-    if (g.status === 'saved') return out.buildResponse(out.state);
-    if (g.status === 'already') return out.buildResponse(g.state!);
-    // Rebase: loop and redo the op on the fresh state.
+    const key = `close:${id}`;
+    const lock = await acquireRecord(env, key);
+    if (!lock) return err('close changed concurrently; retry the step', 409);
+    try {
+      const loaded = lock.value !== null ? (JSON.parse(lock.value) as CloseState) : await loadClose(env, id);
+      if (!loaded) return err('close not found', 404);
+      const out = await op(loaded, host);
+      if ('error' in out) return out.error;
+      const g = await guardSave(env, out.state, out.parentDigest, out.envlp.envelopeDigest, async (s) =>
+        commitRecord(env, lock.stub, key, lock.lease, JSON.stringify(s)),
+      );
+      if (g.status === 'saved') {
+        if (out.afterSave) await out.afterSave(out.state);
+        return out.buildResponse(out.state);
+      }
+      if (g.status === 'already') return out.buildResponse(g.state!);
+      // Rebase: loop and redo the op on the fresh state.
+    } finally {
+      await releaseRecord(env, lock.stub, key, lock.lease);
+    }
   }
   return err('close changed concurrently; retry the step', 409);
 }
 
 function closePublicView(state: CloseState, chain: Envelope[]): Record<string, unknown> {
+  // Contacts stay server-side (voice/call reads them from stored state):
+  // the public view carries only whether a contact is on file — the
+  // DreamTerms shape ({ name, hasContact }) — never the phone itself.
   return {
     ...state,
+    seller: { name: state.seller.name, hasContact: !!state.seller.contact },
+    buyer: { name: state.buyer.name, hasContact: !!state.buyer.contact },
     chain: chain.map((e) => ({
       digest: e.envelopeDigest,
       receiptType: e.receiptType,
@@ -321,6 +534,7 @@ button{padding:.5rem 1rem;margin-top:.5rem;cursor:pointer}pre{background:#f4f4f4
 <body>
 <h1>DreamClose v0.1 — Boardy opens, DreamClose closes, with receipts</h1>
 <p>Close pipeline: mastery eval &rarr; create &rarr; terms &rarr; deposits &rarr; checklist &rarr; handover &rarr; verify. Every step receipted as a SHA-256 envelope. Unsigned v0.1 (Ed25519 signing is a later step).</p>
+<p><label>Operator API key (INBOUND_API_KEY — required for evals, creates, terms, deposits, checklist and close reads; kept in this tab's session storage only) <input id="apiKey" type="password" placeholder="paste once per session"></label></p>
 
 <section id="mastery"><h2>1. Mastery</h2>
 <p id="mlevel">Loading mastery…</p>
@@ -363,9 +577,12 @@ button{padding:.5rem 1rem;margin-top:.5rem;cursor:pointer}pre{background:#f4f4f4
 
 <script>
 const $=id=>document.getElementById(id);
+function apiKey(){const v=($('apiKey')&&$('apiKey').value)||sessionStorage.getItem('dc-api-key')||'';if(v)sessionStorage.setItem('dc-api-key',v);return v;}
 const show=(el,v)=>{el.textContent=typeof v==='string'?v:JSON.stringify(v,null,2)};
 async function call(path,method,body){
-  const r=await fetch(path,{method,headers:{'content-type':'application/json'},body:body?JSON.stringify(body):undefined});
+  const headers={'content-type':'application/json'};
+  const k=apiKey(); if(k) headers['Authorization']='Bearer '+k;
+  const r=await fetch(path,{method,headers,body:body?JSON.stringify(body):undefined});
   const t=await r.json().catch(()=>({raw:'non-json response',status:r.status}));
   return {status:r.status,...t};
 }
@@ -402,6 +619,7 @@ $('check').onclick=async()=>{show($('sout'),await callRetry('/closes/'+$('cid').
 $('state').onclick=async()=>{show($('vout'),await call('/closes/'+$('cid').value,'GET'))};
 $('verify').onclick=async()=>{show($('vout'),await call('/closes/'+$('cid').value+'/verify','GET'))};
 $('seed').onclick=async()=>{show($('seedout'),await call('/closes/seed-001','POST'))};
+if($('apiKey')) $('apiKey').value=sessionStorage.getItem('dc-api-key')||'';
 loadMastery();
 </script></body></html>`;
 
@@ -412,9 +630,41 @@ export default {
     const host = url.host;
 
     try {
-      // --- UI ---
+      // --- Inbound auth + rate limiting (Leg F, audit P6) -----------------
+      // Protected = anything that writes state, places a call, or reads a
+      // close (close reads stay key-gated as defense-in-depth even though
+      // the public view no longer carries contacts) or a call status.
+      // Public reads (UI, /health, /mastery GET, /verify) are
+      // rate-limited only. /voice/inbound skips the bearer check — Twilio
+      // cannot send one — and validates the Twilio signature inline below.
+      const isVoiceCall = request.method === 'POST' && path === '/voice/call';
+      const isVoiceStatus = request.method === 'GET' && path.startsWith('/voice/status/');
+      const isWebhook = request.method === 'POST' && path === '/voice/inbound';
+      const isMasteryEval = request.method === 'POST' && path === '/mastery/evaluate';
+      const isSeed = request.method === 'POST' && path === '/closes/seed-001';
+      const isCreate = request.method === 'POST' && path === '/closes';
+      const closeSub = path.match(/^\/closes\/[^/]+(?:\/(terms|deposits|checklist|verify))?$/);
+      const isCloseWrite = !!closeSub && request.method === 'POST' && (closeSub[1] === 'terms' || closeSub[1] === 'deposits' || closeSub[1] === 'checklist');
+      const isCloseRead = !!closeSub && request.method === 'GET' && !closeSub[1];
+      // Merge leg (Dec 6): the DreamConnect handoff receiver writes state
+      // (arrival record + seeds a close) — it is a protected route.
+      // DreamConnect forwards env.INBOUND_API_KEY on the sibling POST.
+      const isHandoff = request.method === 'POST' && path === '/handoff';
+      const needsAuth = isVoiceCall || isVoiceStatus || isMasteryEval || isSeed || isCreate || isCloseWrite || isCloseRead || isHandoff;
+      const kind: RateKind = isVoiceCall ? 'voice' : isWebhook ? 'webhook' : isCloseRead || isVoiceStatus ? 'read' : needsAuth ? 'mutation' : 'read';
+      const limited = rateLimited(request, kind);
+      if (limited) return limited;
+      if (needsAuth) {
+        const unauth = authCheck(request, env.INBOUND_API_KEY);
+        if (unauth) return unauth;
+      }
+
+      // --- UI + health ---
       if (request.method === 'GET' && path === '/') {
         return new Response(UI_HTML, { headers: { 'content-type': 'text/html; charset=utf-8' } });
+      }
+      if (request.method === 'GET' && path === '/health') {
+        return json({ ok: true, service: 'dreamclose', version: '0.1', receiptVersion: RECEIPT_VERSION, authConfigured: Boolean(env.INBOUND_API_KEY) });
       }
 
       // --- Mastery ---
@@ -434,50 +684,87 @@ export default {
         const body = (await request.json().catch(() => ({}))) as { answers?: { scenarioId: string; answer: number }[] };
         if (!Array.isArray(body.answers)) return err('need { answers: [{ scenarioId, answer }] }', 400);
         const result = gradeAnswers(body.answers);
-        const prev = await getMastery(env);
-        const attempts = (prev?.attempts ?? 0) + 1;
-        let level: MasteryLevel = 'untrained';
-        let passedAt: string | null = prev?.passedAt ?? null;
-        if (result.passed) {
-          passedAt = new Date().toISOString();
-          const completed = await countCompletedCloses(env);
-          level = completed >= 3 ? 'master' : 'qualified';
+        // Guarded mastery save: concurrent evaluations used to lose attempt
+        // counts and clobber passedAt/score (blind get -> attempts+1 -> put).
+        // Leg E (P1): the evaluate runs under the `mastery` DO lease — the
+        // guard is defense-in-depth only (audit §3). A lock that cannot be
+        // acquired in 5 tries is a retryable 409.
+        for (let attempt = 0; attempt < 3; attempt++) {
+          const mLock = await acquireRecord(env, 'mastery');
+          if (!mLock) return err('mastery changed concurrently; retry the evaluation', 409);
+          try {
+            const { raw: prevRaw, record: prev } = await getMasteryRaw(env);
+            const attempts = (prev?.attempts ?? 0) + 1;
+          let level: MasteryLevel = 'untrained';
+          let passedAt: string | null = prev?.passedAt ?? null;
+          if (result.passed) {
+            passedAt = new Date().toISOString();
+            const completed = await countCompletedCloses(env);
+            level = completed >= 3 ? 'master' : 'qualified';
+          }
+          const record: MasteryRecord = { level, score: result.score, total: result.total, passedAt, attempts };
+          // Receipt the evaluation as an envelope (standalone chain, keyed by digest).
+          const envlp = await createEnvelope({
+            receiptType: 'close.mastery',
+            input: { answers: body.answers },
+            output: { score: result.score, total: result.total, passed: result.passed, level },
+            parentDigest: null,
+            priorReceiptHash: null,
+            actor: ACTOR,
+            artifactType: ARTIFACT_TYPE,
+            host,
+          });
+          await env.KV.put(`env:${envlp.envelopeDigest}`, JSON.stringify(envlp));
+          const g = await guardSaveMastery(env, record, prevRaw, async (s) =>
+            commitRecord(env, mLock.stub, 'mastery', mLock.lease, s),
+          );
+          if (g.status === 'saved' || g.status === 'already') {
+            const saved = g.status === 'already' ? g.record! : record;
+            return json({ ok: true, ...result, level: saved.level, mastery: saved, receiptDigest: envlp.envelopeDigest });
+          }
+          // Rebase: redo the evaluation on the fresh record.
+          } finally {
+            await releaseRecord(env, mLock.stub, 'mastery', mLock.lease);
+          }
         }
-        const record: MasteryRecord = { level, score: result.score, total: result.total, passedAt, attempts };
-        await env.KV.put('mastery', JSON.stringify(record));
-        // Receipt the evaluation as an envelope (standalone chain, keyed by digest).
-        const envlp = await createEnvelope({
-          receiptType: 'close.mastery',
-          input: { answers: body.answers },
-          output: { score: result.score, total: result.total, passed: result.passed, level },
-          parentDigest: null,
-          priorReceiptHash: null,
-          actor: ACTOR,
-          artifactType: ARTIFACT_TYPE,
-          host,
-        });
-        await env.KV.put(`env:${envlp.envelopeDigest}`, JSON.stringify(envlp));
-        return json({ ok: true, ...result, level, mastery: record, receiptDigest: envlp.envelopeDigest });
+        return err('mastery changed concurrently; retry the evaluation', 409);
       }
 
-      // --- Seed Close #001 (exempt from the mastery gate: a record, not a live close) ---
-      if (request.method === 'POST' && path === '/closes/seed-001') {
-        const existing = await loadClose(env, 'close-001');
+      // --- Handoff receiver (DreamConnect -> DreamClose) ------------------
+      if (request.method === 'POST' && path === '/handoff') {
+        const body = (await request.json().catch(() => ({}))) as unknown;
+        const v = validateHandoffPayload(body);
+        if (!v.ok) return err(v.error, 400);
+        const payload = v.payload;
+        const existing = await getHandoff(env, payload.introId);
         if (existing) {
-          const chain = await loadEnvelopes(env, existing);
-          return json({ ok: true, seeded: false, close: closePublicView(existing, chain) });
+          if (existing.payload.introHeadDigest === payload.introHeadDigest) {
+            return json({ ok: true, service: 'dreamclose', introId: payload.introId, closeId: existing.closeId, receiptDigest: existing.receiptDigest, receivedAt: existing.receivedAt, duplicate: true });
+          }
+          return err('handoff already recorded for this introId with a different introHeadDigest', 409, { receiptDigest: existing.receiptDigest });
         }
+        // Seed the close pipeline from the public facts. Deterministic id
+        // from the introId: a re-send maps to the same close, never a dup.
+        const closeId = `c-handoff-${payload.introId}`;
+        const price =
+          payload.agent.priceMin !== null && payload.agent.priceMin > 0
+            ? payload.agent.priceMin
+            : payload.user.budgetMin !== null && payload.user.budgetMin > 0
+              ? payload.user.budgetMin
+              : payload.user.budgetMax !== null && payload.user.budgetMax > 0
+                ? payload.user.budgetMax
+                : 0;
+        const priceTbd = price === 0;
+        const scope = `DreamConnect intro ${payload.introId}: ${payload.agent.name} — ${(payload.agent.offers ?? []).join(', ') || 'services'} — for ${payload.user.name} (${(payload.user.needKeywords ?? []).join(', ') || 'unspecified need'})`;
         const state: CloseState = {
-          id: 'close-001',
-          seller: { name: 'DreamNet / Brandon' },
-          buyer: { name: 'Brian Chobot / Navy Blue Pool Service' },
-          scope: '$1k website build — services, service area, quote form, click-to-call, reviews, hours; domain + handover',
-          price: 1000,
-          deposit1Amount: 500,
-          deposit2Amount: 500,
-          status: 'hold',
-          holdReason:
-            'Operating name unconfirmed — NAVY BLUE POOL SERVICE, LLC administratively dissolved 09/23/2022 (Sunbiz L12000102596). HOLD until Boardy confirms Brian\u2019s current operating name. NOT a live close.',
+          id: closeId,
+          seller: { name: payload.agent.name },
+          buyer: { name: payload.user.name },
+          scope,
+          price,
+          deposit1Amount: price / 2,
+          deposit2Amount: price / 2,
+          status: 'open',
           createdAt: new Date().toISOString(),
           headDigest: null,
           envelopes: [],
@@ -486,18 +773,96 @@ export default {
           termSheetDigest: null,
           termSheetSource: null,
           externalChainVerified: false,
+          handoffIntroId: payload.introId,
+          handoffDigest: null,
         };
+        const receivedAt = new Date().toISOString();
         const envlp = await appendEnvelope(
           env,
           state,
           host,
-          'close.seed',
-          { closeId: 'close-001' },
-          { id: state.id, status: state.status, holdReason: state.holdReason, price: state.price },
-          { seeded: true },
+          'close.handoff_received',
+          payload,
+          { closeId, introId: payload.introId, status: 'open', price, priceTbd },
         );
+        state.handoffDigest = envlp.envelopeDigest;
         await saveClose(env, state);
-        return json({ ok: true, seeded: true, close: closePublicView(state, [envlp]) });
+        const record: HandoffRecord = { introId: payload.introId, target: 'dreamclose', closeId, payload, receiptDigest: envlp.envelopeDigest, receivedAt };
+        await env.KV.put(handoffKey(payload.introId), JSON.stringify(record));
+        return json({ ok: true, service: 'dreamclose', introId: payload.introId, closeId, receiptDigest: envlp.envelopeDigest, receivedAt, priceTbd }, 200);
+      }
+      if (request.method === 'GET' && path.startsWith('/handoff/')) {
+        const introId = decodeURIComponent(path.slice('/handoff/'.length));
+        if (!introId || introId.includes('/')) return err('handoff not found', 404);
+        const r = await getHandoff(env, introId);
+        if (!r) return err('handoff not found', 404);
+        return json({ ok: true, handoff: r });
+      }
+
+      // --- Seed Close #001 (exempt from the mastery gate: a record, not a live close) ---
+      if (request.method === 'POST' && path === '/closes/seed-001') {
+        // Guarded create: two concurrent seeds used to both see null and both
+        // append distinct seed envelopes, the second save overwriting the
+        // first. The seed envelope digest is the witness here.
+        // Leg E (P1): the seed runs under the `close:close-001` DO lease —
+        // the guard is defense-in-depth only (audit §3).
+        for (let attempt = 0; attempt < 3; attempt++) {
+          const seedKey = 'close:close-001';
+          const seedLock = await acquireRecord(env, seedKey);
+          if (!seedLock) return err('close changed concurrently; retry the step', 409);
+          try {
+            const existing = seedLock.value !== null ? (JSON.parse(seedLock.value) as CloseState) : await loadClose(env, 'close-001');
+            if (existing) {
+              const chain = await loadEnvelopes(env, existing);
+              return json({ ok: true, seeded: false, close: closePublicView(existing, chain) });
+            }
+          const state: CloseState = {
+            id: 'close-001',
+            seller: { name: 'DreamNet / Brandon' },
+            buyer: { name: 'Brian Chobot / Navy Blue Pool Service' },
+            scope: '$1k website build — services, service area, quote form, click-to-call, reviews, hours; domain + handover',
+            price: 1000,
+            deposit1Amount: 500,
+            deposit2Amount: 500,
+            status: 'hold',
+            holdReason:
+              'Operating name unconfirmed — NAVY BLUE POOL SERVICE, LLC administratively dissolved 09/23/2022 (Sunbiz L12000102596). HOLD until Boardy confirms Brian\u2019s current operating name. NOT a live close.',
+            createdAt: new Date().toISOString(),
+            headDigest: null,
+            envelopes: [],
+            deposits: { '1': null, '2': null },
+            checklist: { scope_signed: null, deposit_1: null, build: null, deposit_2: null, handover: null },
+            termSheetDigest: null,
+            termSheetSource: null,
+            externalChainVerified: false,
+            handoffIntroId: null,
+            handoffDigest: null,
+          };
+          const envlp = await appendEnvelope(
+            env,
+            state,
+            host,
+            'close.seed',
+            { closeId: 'close-001' },
+            { id: state.id, status: state.status, holdReason: state.holdReason, price: state.price },
+            { seeded: true },
+          );
+          const g = await guardSave(env, state, null, envlp.envelopeDigest, async (s) =>
+            commitRecord(env, seedLock.stub, seedKey, seedLock.lease, JSON.stringify(s)),
+          );
+          if (g.status === 'saved') {
+            return json({ ok: true, seeded: true, close: closePublicView(state, [envlp]) });
+          }
+          if (g.status === 'already') {
+            const chain = await loadEnvelopes(env, g.state!);
+            return json({ ok: true, seeded: false, close: closePublicView(g.state!, chain) });
+          }
+          // Rebase: another seed landed — loop and return it as existing.
+          } finally {
+            await releaseRecord(env, seedLock.stub, seedKey, seedLock.lease);
+          }
+        }
+        return err('close changed concurrently; retry the step', 409);
       }
 
       // --- Create a close (mastery-gated) ---
@@ -549,16 +914,33 @@ export default {
           termSheetDigest: null,
           termSheetSource: null,
           externalChainVerified: false,
+          handoffIntroId: null,
+          handoffDigest: null,
         };
         const envlp = await appendEnvelope(
           env,
           state,
           host,
           'close.created',
-          { seller: state.seller, buyer: state.buyer, scope: state.scope, price: state.price },
+          { seller: { name: state.seller.name, hasContact: !!state.seller.contact }, buyer: { name: state.buyer.name, hasContact: !!state.buyer.contact }, scope: state.scope, price: state.price },
           { id, status: state.status, deposit1Amount: d1, deposit2Amount: d2 },
         );
-        await saveClose(env, state);
+        // Leg E (P1): seed the DO at create time so the first mutation's
+        // lock finds the authoritative state immediately — this closes the
+        // create→first-mutation KV-lag window. Fall back to the plain KV
+        // put when the lease is unavailable (a new id has no prior state
+        // to clobber, so the fallback is safe).
+        const createLock = await acquireRecord(env, `close:${id}`);
+        if (createLock) {
+          try {
+            const ok = await commitRecord(env, createLock.stub, `close:${id}`, createLock.lease, JSON.stringify(state));
+            if (!ok) await saveClose(env, state);
+          } finally {
+            await releaseRecord(env, createLock.stub, `close:${id}`, createLock.lease);
+          }
+        } else {
+          await saveClose(env, state);
+        }
         return json({ ok: true, id, close: closePublicView(state, [envlp]), receipt: envlp }, 201);
       }
 
@@ -696,14 +1078,36 @@ export default {
               { closeId: id, step },
             );
             state.checklist[step] = envlp.envelopeDigest;
+            // Mastery upgrade, deferred to afterSave: the old code put the
+            // mastery record inline, before the guard decision — on a rebase
+            // the close save was discarded but the mastery write had already
+            // fired. The upgrade is idempotent in value (level:'master')
+            // and now only fires when the checklist save actually lands.
+            // Leg E (P1): the upgrade itself runs under the `mastery` DO
+            // lease (a different record key than the close lock, so no
+            // lock-ordering hazard) with the guard as defense-in-depth.
+            // If the mastery record advanced concurrently the upgrade is
+            // skipped — a later evaluation sets master from the fresh count.
+            let afterSave: ((finalState: CloseState) => Promise<void>) | undefined;
             if (step === 'handover') {
               state.status = 'complete';
-              // Mastery upgrade: a passed closer with 3 completed closes is a master.
               const mastery = await getMastery(env);
               if (mastery && mastery.passedAt) {
                 const completed = await countCompletedCloses(env);
                 if (completed >= 3 && mastery.level !== 'master') {
-                  await env.KV.put('mastery', JSON.stringify({ ...mastery, level: 'master' as MasteryLevel }));
+                  const upgraded: MasteryRecord = { ...mastery, level: 'master' as MasteryLevel };
+                  afterSave = async () => {
+                    const mLock = await acquireRecord(env, 'mastery');
+                    if (!mLock) return;
+                    try {
+                      const { raw: prevRaw } = await getMasteryRaw(env);
+                      await guardSaveMastery(env, upgraded, prevRaw, async (s) =>
+                        commitRecord(env, mLock.stub, 'mastery', mLock.lease, s),
+                      );
+                    } finally {
+                      await releaseRecord(env, mLock.stub, 'mastery', mLock.lease);
+                    }
+                  };
                 }
               }
             }
@@ -711,6 +1115,7 @@ export default {
               state,
               parentDigest,
               envlp,
+              ...(afterSave ? { afterSave } : {}),
               buildResponse: async (s) =>
                 json({ ok: true, close: closePublicView(s, await loadEnvelopes(env, s)), receipt: envlp }),
             };
@@ -748,21 +1153,31 @@ export default {
         }
         // The call is placed exactly once above. Only the receipt recording
         // retries, guarded against lost updates — never re-place the call.
+        // Leg E (P1): the receipt loop runs under the close DO lease — the
+        // guard is defense-in-depth only (audit §3).
         let receipt: Envelope | null = null;
         for (let attempt = 0; attempt < 3 && !receipt; attempt++) {
-          const s = await loadClose(env, body.closeId);
-          if (!s) break;
-          const parentDigest = s.headDigest;
-          const envlp = await appendEnvelope(
-            env,
-            s,
-            host,
-            'close.voice_call',
-            { to: body.to, message: body.message },
-            { closeId: s.id, sid: data.sid, status: data.status ?? null },
-          );
-          const g = await guardSave(env, s, parentDigest, envlp.envelopeDigest);
-          if (g.status === 'saved' || g.status === 'already') receipt = envlp;
+          const vLock = await acquireRecord(env, `close:${body.closeId}`);
+          if (!vLock) continue;
+          try {
+            const s = vLock.value !== null ? (JSON.parse(vLock.value) as CloseState) : await loadClose(env, body.closeId);
+            if (!s) break;
+            const parentDigest = s.headDigest;
+            const envlp = await appendEnvelope(
+              env,
+              s,
+              host,
+              'close.voice_call',
+              { to: body.to, message: body.message },
+              { closeId: s.id, sid: data.sid, status: data.status ?? null },
+            );
+            const g = await guardSave(env, s, parentDigest, envlp.envelopeDigest, async (st) =>
+              commitRecord(env, vLock.stub, `close:${body.closeId}`, vLock.lease, JSON.stringify(st)),
+            );
+            if (g.status === 'saved' || g.status === 'already') receipt = envlp;
+          } finally {
+            await releaseRecord(env, vLock.stub, `close:${body.closeId}`, vLock.lease);
+          }
         }
         if (receipt) return json({ ok: true, sid: data.sid, status: data.status ?? null, receipt });
         return json({
@@ -787,20 +1202,15 @@ export default {
       }
 
       if (request.method === 'POST' && path === '/voice/inbound') {
-        const form = await request.formData();
-        const from = String(form.get('From') ?? '');
-        const to = String(form.get('To') ?? '');
-        const callSid = String(form.get('CallSid') ?? '');
-        const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+        // Twilio-signed, not bearer-authed: validate via the caller worker
+        // (which holds the Auth Token). Fail closed on a bad signature.
+        const v = await validateTwilioWebhook(request, env.TWILIO_CALLER_KEY, TWILIO_WORKER_URL);
+        if (v instanceof Response) return v;
         const twiml =
           `<Response><Say voice="alice">Hello, this is DreamClose calling about your website project.</Say>` +
           `<Gather numDigits="1" action="${TWILIO_WORKER_URL}/gather" method="POST" timeout="10">` +
           `<Say voice="alice">Press 1 if you would like the details texted to you, or just stay on the line.</Say>` +
           `</Gather><Say voice="alice">Thanks, goodbye.</Say></Response>`;
-        void from;
-        void to;
-        void callSid;
-        void esc;
         return new Response(twiml, { headers: { 'content-type': 'text/xml' } });
       }
 

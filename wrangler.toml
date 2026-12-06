@@ -10,3 +10,15 @@ id = "afc179bf633c4defb8a3f979104587e3"
 # No [vars] here on purpose: wrangler deploy syncs [vars] and would wipe
 # dashboard variables not present locally. Secrets only via `wrangler secret put`.
 # Required secret: TWILIO_CALLER_KEY (bearer key for the verity-twilio-caller worker).
+# Leg F secret: INBOUND_API_KEY (shared inbound bearer secret, same value on all three services).
+
+# Leg E (P1): Durable Object single writer — one DO per record key, SQLite
+# storage, authoritative state per close/mastery record. DO NOT DEPLOY from
+# this leg alone — a merge leg deploys the combined branch.
+[[durable_objects.bindings]]
+name = "SINGLE_WRITER"
+class_name = "SingleWriter"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["SingleWriter"]

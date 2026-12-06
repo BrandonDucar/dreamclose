@@ -1,0 +1,215 @@
+{
+  "service": "dreamclose",
+  "chain": [
+    {
+      "receiptVersion": "dreamclose.receipt.v1",
+      "receiptType": "close.created",
+      "inputHash": "7285e27f71ee64c710bf546843193e3825b52792435ce85a02111f4c1251ca76",
+      "outputHash": "dcb9a61cc7746fa5af7a5f0687fa1459e6501074fadab6fecf1445ba23a83d00",
+      "priorReceiptHash": null,
+      "parentDigest": null,
+      "timestamp": "2026-12-06T06:00:01.650Z",
+      "host": "fixture.local",
+      "actor": {
+        "id": "dreamclose",
+        "role": "closer"
+      },
+      "signature": null,
+      "appendOnly": true,
+      "authorityGranted": false,
+      "executionAllowed": false,
+      "remoteDelivered": false,
+      "visibility": "PRIVATE",
+      "artifactType": "dreamclose.close",
+      "payload": {
+        "input": {
+          "scope": "legacy close"
+        },
+        "output": {
+          "id": "legacy-c1"
+        }
+      },
+      "envelopeDigest": "02f0ab45ac70c9b2c1c84e0f46b11f6e9ff01925f5b4b372c90d7f353b637fc2"
+    },
+    {
+      "receiptVersion": "dreamclose.receipt.v1",
+      "receiptType": "close.created",
+      "inputHash": "eca4a0b0835f3f054e8c5ada9bb9130de6a1697f2c3d6fb9cd75ceef34b90b6e",
+      "outputHash": "0456b3aaea7358cf17ba5ff1ade4bb3212ddb14c25cd2aa4e7a1c1866eb647e0",
+      "priorReceiptHash": "02f0ab45ac70c9b2c1c84e0f46b11f6e9ff01925f5b4b372c90d7f353b637fc2",
+      "parentDigest": "02f0ab45ac70c9b2c1c84e0f46b11f6e9ff01925f5b4b372c90d7f353b637fc2",
+      "timestamp": "2026-12-06T06:00:01.652Z",
+      "host": "fixture.local",
+      "actor": {
+        "id": "dreamclose",
+        "role": "closer"
+      },
+      "signature": null,
+      "appendOnly": true,
+      "authorityGranted": false,
+      "executionAllowed": false,
+      "remoteDelivered": false,
+      "visibility": "PRIVATE",
+      "artifactType": "dreamclose.close",
+      "payload": {
+        "input": {
+          "which": 1,
+          "amount": 500
+        },
+        "output": {
+          "closeId": "legacy-c1",
+          "which": 1
+        }
+      },
+      "envelopeDigest": "486df258bf22326e7545745846fa4bf36072f47c7c915447350252a71688c492"
+    },
+    {
+      "receiptVersion": "dreamclose.receipt.v1",
+      "receiptType": "close.created",
+      "inputHash": "ec676f804dec9c2967dc40888823a0197b4c296297b0b773626066938f743e09",
+      "outputHash": "9404991467b2afb39f4f0c3f6364c294e0a500d766edf5261186519e2e4a2951",
+      "priorReceiptHash": "486df258bf22326e7545745846fa4bf36072f47c7c915447350252a71688c492",
+      "parentDigest": "486df258bf22326e7545745846fa4bf36072f47c7c915447350252a71688c492",
+      "timestamp": "2026-12-06T06:00:01.654Z",
+      "host": "fixture.local",
+      "actor": {
+        "id": "dreamclose",
+        "role": "closer"
+      },
+      "signature": null,
+      "appendOnly": true,
+      "authorityGranted": false,
+      "executionAllowed": false,
+      "remoteDelivered": false,
+      "visibility": "PRIVATE",
+      "artifactType": "dreamclose.close",
+      "payload": {
+        "input": {
+          "step": "scope_signed"
+        },
+        "output": {
+          "closeId": "legacy-c1",
+          "step": "scope_signed"
+        }
+      },
+      "envelopeDigest": "7658b7ba43fbbc8d0aaf141e2258ba849f8050f573679071da8141fa86b413e2"
+    }
+  ],
+  "checks": [
+    {
+      "name": "env[0].digest-format",
+      "ok": true,
+      "detail": "envelopeDigest is 64 lowercase hex"
+    },
+    {
+      "name": "env[0].input-hash",
+      "ok": true,
+      "detail": "inputHash re-derives from payload.input"
+    },
+    {
+      "name": "env[0].output-hash",
+      "ok": true,
+      "detail": "outputHash re-derives from payload.output"
+    },
+    {
+      "name": "env[0].envelope-digest",
+      "ok": true,
+      "detail": "envelopeDigest re-derives from body"
+    },
+    {
+      "name": "env[0].chassis-literals",
+      "ok": true,
+      "detail": "appendOnly/authorityGranted/executionAllowed/remoteDelivered/visibility literals hold"
+    },
+    {
+      "name": "env[0].signing",
+      "ok": true,
+      "detail": "unsigned v0.1 — Ed25519 signing is a later step, not faked"
+    },
+    {
+      "name": "env[0].genesis",
+      "ok": true,
+      "detail": "genesis envelope has null parent/prior"
+    },
+    {
+      "name": "env[1].digest-format",
+      "ok": true,
+      "detail": "envelopeDigest is 64 lowercase hex"
+    },
+    {
+      "name": "env[1].input-hash",
+      "ok": true,
+      "detail": "inputHash re-derives from payload.input"
+    },
+    {
+      "name": "env[1].output-hash",
+      "ok": true,
+      "detail": "outputHash re-derives from payload.output"
+    },
+    {
+      "name": "env[1].envelope-digest",
+      "ok": true,
+      "detail": "envelopeDigest re-derives from body"
+    },
+    {
+      "name": "env[1].chassis-literals",
+      "ok": true,
+      "detail": "appendOnly/authorityGranted/executionAllowed/remoteDelivered/visibility literals hold"
+    },
+    {
+      "name": "env[1].signing",
+      "ok": true,
+      "detail": "unsigned v0.1 — Ed25519 signing is a later step, not faked"
+    },
+    {
+      "name": "env[1].parent-link",
+      "ok": true,
+      "detail": "parentDigest resolves to previous envelope"
+    },
+    {
+      "name": "env[1].prior-link",
+      "ok": true,
+      "detail": "priorReceiptHash resolves to previous envelope"
+    },
+    {
+      "name": "env[2].digest-format",
+      "ok": true,
+      "detail": "envelopeDigest is 64 lowercase hex"
+    },
+    {
+      "name": "env[2].input-hash",
+      "ok": true,
+      "detail": "inputHash re-derives from payload.input"
+    },
+    {
+      "name": "env[2].output-hash",
+      "ok": true,
+      "detail": "outputHash re-derives from payload.output"
+    },
+    {
+      "name": "env[2].envelope-digest",
+      "ok": true,
+      "detail": "envelopeDigest re-derives from body"
+    },
+    {
+      "name": "env[2].chassis-literals",
+      "ok": true,
+      "detail": "appendOnly/authorityGranted/executionAllowed/remoteDelivered/visibility literals hold"
+    },
+    {
+      "name": "env[2].signing",
+      "ok": true,
+      "detail": "unsigned v0.1 — Ed25519 signing is a later step, not faked"
+    },
+    {
+      "name": "env[2].parent-link",
+      "ok": true,
+      "detail": "parentDigest resolves to previous envelope"
+    },
+    {
+      "name": "env[2].prior-link",
+      "ok": true,
+      "detail": "priorReceiptHash resolves to previous envelope"
+    }
+  ]
+}
