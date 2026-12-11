@@ -4,8 +4,8 @@
 // assert. Run: node test/test.mjs
 
 import { execFileSync } from 'node:child_process';
-import { writeFileSync, unlinkSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
+import fs, { writeFileSync, unlinkSync } from 'node:fs';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { dirname, join } from 'node:path';
 
 const dir = dirname(fileURLToPath(import.meta.url));
@@ -13,7 +13,15 @@ const root = join(dir, '..');
 const bundlePath = join(dir, '.bundle-test.mjs');
 const entryPath = join(dir, '.entry-test.ts');
 
-const ESBUILD = '/home/hatch/workspace/dreamnet/cf-unused/node_modules/.bin/esbuild';
+const binName = process.platform === 'win32' ? 'esbuild.cmd' : 'esbuild';
+const ESBUILD =
+  process.env.ESBUILD ||
+  [
+    join(root, 'node_modules', '.bin', binName),
+    process.env.APPDATA ? join(process.env.APPDATA, 'npm', 'node_modules', 'wrangler', 'node_modules', '.bin', binName) : '',
+    '/home/hatch/workspace/dreamnet/cf-unused/node_modules/.bin/esbuild',
+  ].find((p) => p && fs.existsSync(p)) ||
+  'esbuild';
 
 writeFileSync(
   entryPath,
@@ -29,8 +37,9 @@ function check(name, ok, detail = '') {
 try {
   execFileSync(ESBUILD, [entryPath, '--bundle', '--format=esm', `--outfile=${bundlePath}`], {
     stdio: 'pipe',
+    shell: process.platform === 'win32' && ESBUILD.endsWith('.cmd'),
   });
-  const mod = await import(bundlePath);
+  const mod = await import(pathToFileURL(bundlePath).href);
   const { canonicalize, sha256Hex, createEnvelope, verifyEnvelope, verifyChain } = mod;
   const { SCENARIOS, gradeAnswers, publicScenarios, PRINCIPLES, PASS_THRESHOLD } = mod.mastery;
 

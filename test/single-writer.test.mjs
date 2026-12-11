@@ -12,21 +12,33 @@
 //   (audit §3 proof 2).
 // No network, no secrets. Protected routes use a test-only bearer key.
 
-import { execSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { strict as assert } from 'node:assert';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const serviceDir = process.argv[2] ? path.resolve(process.argv[2]) : path.resolve(__dirname, '..');
-const ESBUILD = '/home/hatch/workspace/dreamnet/cf-unused/node_modules/.bin/esbuild';
-const BUNDLE = '/tmp/dc-single-writer-test.mjs';
+const binName = process.platform === 'win32' ? 'esbuild.cmd' : 'esbuild';
+const ESBUILD =
+  process.env.ESBUILD ||
+  [
+    path.join(serviceDir, 'node_modules', '.bin', binName),
+    process.env.APPDATA ? path.join(process.env.APPDATA, 'npm', 'node_modules', 'wrangler', 'node_modules', '.bin', binName) : '',
+    '/home/hatch/workspace/dreamnet/cf-unused/node_modules/.bin/esbuild',
+  ].find((p) => p && fs.existsSync(p)) ||
+  'esbuild';
+const tmpDir = os.tmpdir();
+const BUNDLE = path.join(tmpDir, 'dc-single-writer-test.mjs');
+const MASTERY_BUNDLE = path.join(tmpDir, 'dc-mastery-bundle.mjs');
 const LAG_MS = 4000; // record-key lag; envelope keys propagate in 500 ms (see LaggyKV)
 const TEST_KEY = 'test-key-123';
 
-execSync(`${ESBUILD} --bundle ${serviceDir}/src/index.ts --format=esm --outfile=${BUNDLE}`, { stdio: 'pipe' });
-const mod = await import(BUNDLE);
+execFileSync(ESBUILD, ['--bundle', path.join(serviceDir, 'src', 'index.ts'), '--format=esm', `--outfile=${BUNDLE}`], { stdio: 'pipe', shell: process.platform === 'win32' && ESBUILD.endsWith('.cmd') });
+const mod = await import(pathToFileURL(BUNDLE).href);
 const worker = mod.default;
 const { SingleWriter } = mod;
 const HAS_DO = typeof SingleWriter === 'function';
@@ -167,9 +179,9 @@ async function check(name, fn) {
 async function passMastery(env) {
   // Grade via the worker's own scenarios: the correct answer index is not
   // public, so answer from the bundled mastery module (test-only import).
-  const bundle = '/tmp/dc-mastery-bundle.mjs';
-  execSync(`${ESBUILD} --bundle ${serviceDir}/src/mastery.ts --format=esm --outfile=${bundle}`, { stdio: 'pipe' });
-  const mastery = await import(bundle);
+  const bundle = MASTERY_BUNDLE;
+  execFileSync(ESBUILD, ['--bundle', path.join(serviceDir, 'src', 'mastery.ts'), '--format=esm', `--outfile=${bundle}`], { stdio: 'pipe', shell: process.platform === 'win32' && ESBUILD.endsWith('.cmd') });
+  const mastery = await import(pathToFileURL(bundle).href);
   const answers = mastery.SCENARIOS.map((s) => ({ scenarioId: s.id, answer: s.correctIndex }));
   const ev = await call(env, '/mastery/evaluate', { method: 'POST', body: { answers } });
   assert.equal(ev.status, 200, JSON.stringify(ev.body));
@@ -249,8 +261,7 @@ await check('P1: concurrent deposit-2 + checklist step both land', async () => {
 
 await check('P1: concurrent mastery evaluations lose no attempts', async () => {
   const env = makeEnv();
-  const bundle = '/tmp/dc-mastery-bundle.mjs';
-  const mastery = await import(bundle);
+  const mastery = await import(pathToFileURL(MASTERY_BUNDLE).href);
   const answers = mastery.SCENARIOS.map((s) => ({ scenarioId: s.id, answer: s.correctIndex }));
   const results = await Promise.all([
     call(env, '/mastery/evaluate', { method: 'POST', body: { answers } }),
@@ -279,6 +290,42 @@ await check('P1: concurrent seed-001 calls seed exactly once', async () => {
 });
 
 if (HAS_DO) {
+  await check('P1: /handoff atomically seeds DO close so immediate terms/deposits/checklist succeed inside KV lag', async () => {
+    const env = makeEnv();
+    const ho = await call(env, '/handoff', {
+      method: 'POST',
+      body: {
+        product: 'dreamconnect',
+        handoffVersion: 'dreamconnect.handoff.v1',
+        target: 'dreamclose',
+        introId: 'lag-handoff-001',
+        introHeadDigest: 'a'.repeat(64),
+        agent: { id: 'ag-lag', name: 'Auditor', offers: ['receipts'], priceMin: 1000, priceModel: 'fixed' },
+        user: { id: 'us-lag', name: 'Dana', needKeywords: ['audit'], budgetMin: 1000, budgetMax: 1500 },
+        scores: { preFilter: 0.9, judgeAgent: 90, judgeUser: 90 },
+      },
+    });
+    assert.equal(ho.status, 200, JSON.stringify(ho.body));
+    const closeId = ho.body.closeId;
+    assert.equal(closeId, 'c-handoff-lag-handoff-001');
+    // Immediately hit terms + deposit 1 + checklist WITHOUT waiting LAG_MS!
+    const tm = await call(env, `/closes/${closeId}/terms`, { method: 'POST', body: { termSheetDigest: 'b'.repeat(64), source: 'dreamterms' } });
+    assert.equal(tm.status, 200, JSON.stringify(tm.body));
+    const badDep = await call(env, `/closes/${closeId}/deposits`, { method: 'POST', body: { which: 1, amount: 123 } });
+    assert.equal(badDep.status, 400, 'mismatched deposit split must fail 400');
+    const badHandover = await call(env, `/closes/${closeId}/checklist`, { method: 'POST', body: { step: 'handover' } });
+    assert.equal(badHandover.status, 409, 'out-of-order handover must fail 409');
+    const d1 = await call(env, `/closes/${closeId}/deposits`, { method: 'POST', body: { which: 1, amount: 500 } });
+    assert.equal(d1.status, 200, JSON.stringify(d1.body));
+    const s1 = await call(env, `/closes/${closeId}/checklist`, { method: 'POST', body: { step: 'scope_signed' } });
+    assert.equal(s1.status, 200, JSON.stringify(s1.body));
+    const s2 = await call(env, `/closes/${closeId}/checklist`, { method: 'POST', body: { step: 'deposit_1' } });
+    assert.equal(s2.status, 200, JSON.stringify(s2.body));
+    await sleep(LAG_MS + 200);
+    const v = await call(env, `/closes/${closeId}/verify`);
+    assert.equal(v.body.verified, true, JSON.stringify(v.body.checks));
+  });
+
   await check('P1: DO lock — second holder gets 423, then succeeds after release', async () => {
     const env = makeEnv();
     const stub = env.SINGLE_WRITER.get(env.SINGLE_WRITER.idFromName('close:test-lock'));

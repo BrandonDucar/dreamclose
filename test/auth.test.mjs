@@ -3,21 +3,34 @@
 // Bundles src/index.ts with esbuild and drives the real Worker fetch
 // handler against an in-memory KV shim. No network, no secrets: fetch to
 // the Twilio caller worker is stubbed.
-import { execSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const serviceDir = path.resolve(__dirname, '..');
-const ESBUILD = '/home/hatch/workspace/dreamnet/cf-unused/node_modules/.bin/esbuild';
+const binName = process.platform === 'win32' ? 'esbuild.cmd' : 'esbuild';
+const ESBUILD =
+  process.env.ESBUILD ||
+  [
+    path.join(serviceDir, 'node_modules', '.bin', binName),
+    process.env.APPDATA ? path.join(process.env.APPDATA, 'npm', 'node_modules', 'wrangler', 'node_modules', '.bin', binName) : '',
+    '/home/hatch/workspace/dreamnet/cf-unused/node_modules/.bin/esbuild',
+  ].find((p) => p && fs.existsSync(p)) ||
+  'esbuild';
+const tmpDir = os.tmpdir();
+const workerOut = path.join(tmpDir, 'dc-auth-worker.mjs');
+const masteryOut = path.join(tmpDir, 'dc-auth-mastery.mjs');
 
-execSync(`${ESBUILD} --bundle ${serviceDir}/src/index.ts --format=esm --outfile=/tmp/dc-auth-worker.mjs`, { stdio: 'pipe' });
-execSync(`${ESBUILD} --bundle ${serviceDir}/src/mastery.ts --format=esm --outfile=/tmp/dc-auth-mastery.mjs`, { stdio: 'pipe' });
+execFileSync(ESBUILD, ['--bundle', path.join(serviceDir, 'src', 'index.ts'), '--format=esm', `--outfile=${workerOut}`], { stdio: 'pipe', shell: process.platform === 'win32' && ESBUILD.endsWith('.cmd') });
+execFileSync(ESBUILD, ['--bundle', path.join(serviceDir, 'src', 'mastery.ts'), '--format=esm', `--outfile=${masteryOut}`], { stdio: 'pipe', shell: process.platform === 'win32' && ESBUILD.endsWith('.cmd') });
 
-const worker = (await import('/tmp/dc-auth-worker.mjs')).default;
-const mastery = await import('/tmp/dc-auth-mastery.mjs');
+const worker = (await import(pathToFileURL(workerOut).href)).default;
+const mastery = await import(pathToFileURL(masteryOut).href);
 
 class FakeKV {
   constructor() {
@@ -305,4 +318,32 @@ test('health stays public and reports authConfigured', async () => {
   const h = await call(env, '/health', { auth: false, ip: IP(9) });
   assert.equal(h.status, 200);
   assert.equal(h.body.authConfigured, true);
+});
+
+test('POST /handoff requires auth, rejects bad target/version, stays idempotent on replay, and 409s on moved headDigest', async () => {
+  const env = makeEnv();
+  const payload = {
+    product: 'dreamconnect',
+    handoffVersion: 'dreamconnect.handoff.v1',
+    target: 'dreamclose',
+    introId: 'intro-handoff-test-1',
+    introHeadDigest: 'a'.repeat(64),
+    agent: { id: 'ag-1', name: 'Auditor', offers: ['receipts'], priceMin: 500, priceModel: 'fixed' },
+    user: { id: 'us-1', name: 'Dana', needKeywords: ['audit'], budgetMin: 500, budgetMax: 1000 },
+    scores: { preFilter: 0.9, judgeAgent: 85, judgeUser: 88 },
+  };
+  const unauth = await call(env, '/handoff', { method: 'POST', auth: false, ip: IP(10), body: payload });
+  assert.equal(unauth.status, 401);
+  const badTarget = await call(env, '/handoff', { method: 'POST', ip: IP(10), body: { ...payload, target: 'dreamterms' } });
+  assert.equal(badTarget.status, 400);
+  const badVer = await call(env, '/handoff', { method: 'POST', ip: IP(10), body: { ...payload, handoffVersion: 'bad.v0' } });
+  assert.equal(badVer.status, 400);
+  const first = await call(env, '/handoff', { method: 'POST', ip: IP(10), body: payload });
+  assert.equal(first.status, 200, JSON.stringify(first.body));
+  assert.equal(first.body.closeId, 'c-handoff-intro-handoff-test-1');
+  const dup = await call(env, '/handoff', { method: 'POST', ip: IP(10), body: payload });
+  assert.equal(dup.status, 200);
+  assert.equal(dup.body.duplicate, true);
+  const moved = await call(env, '/handoff', { method: 'POST', ip: IP(10), body: { ...payload, introHeadDigest: 'b'.repeat(64) } });
+  assert.equal(moved.status, 409);
 });

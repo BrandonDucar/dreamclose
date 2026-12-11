@@ -324,6 +324,8 @@ function validateHandoffPayload(body: unknown): { ok: true; payload: HandoffPayl
 }
 
 async function getHandoff(env: Env, introId: string): Promise<HandoffRecord | null> {
+  const v = await readRecord(env, handoffKey(introId));
+  if (v !== null) return JSON.parse(v) as HandoffRecord;
   const raw = await env.KV.get(handoffKey(introId));
   return raw ? (JSON.parse(raw) as HandoffRecord) : null;
 }
@@ -786,9 +788,30 @@ export default {
           { closeId, introId: payload.introId, status: 'open', price, priceTbd },
         );
         state.handoffDigest = envlp.envelopeDigest;
-        await saveClose(env, state);
+        const hSeedLock = await acquireRecord(env, `close:${state.id}`);
+        if (!hSeedLock) {
+          return err('handoff close seeding conflicted concurrently; retry', 409);
+        }
+        try {
+          if (hSeedLock.value !== null) {
+            const existingClose = JSON.parse(hSeedLock.value) as CloseState;
+            return err('close already seeded for this introId', 409, { closeId: existingClose.id, receiptDigest: existingClose.handoffDigest });
+          }
+          await commitRecord(env, hSeedLock.stub, `close:${state.id}`, hSeedLock.lease, JSON.stringify(state));
+        } finally {
+          await releaseRecord(env, hSeedLock.stub, `close:${state.id}`, hSeedLock.lease);
+        }
         const record: HandoffRecord = { introId: payload.introId, target: 'dreamclose', closeId, payload, receiptDigest: envlp.envelopeDigest, receivedAt };
-        await env.KV.put(handoffKey(payload.introId), JSON.stringify(record));
+        const hRecLock = await acquireRecord(env, handoffKey(payload.introId));
+        if (hRecLock) {
+          try {
+            await commitRecord(env, hRecLock.stub, handoffKey(payload.introId), hRecLock.lease, JSON.stringify(record));
+          } finally {
+            await releaseRecord(env, hRecLock.stub, handoffKey(payload.introId), hRecLock.lease);
+          }
+        } else {
+          await env.KV.put(handoffKey(payload.introId), JSON.stringify(record));
+        }
         return json({ ok: true, service: 'dreamclose', introId: payload.introId, closeId, receiptDigest: envlp.envelopeDigest, receivedAt, priceTbd }, 200);
       }
       if (request.method === 'GET' && path.startsWith('/handoff/')) {
