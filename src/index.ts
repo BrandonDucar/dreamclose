@@ -8,6 +8,11 @@
 
 import { createEnvelope, verifyChain, RECEIPT_VERSION, type Envelope, type ReceiptType, type Check } from './core';
 import { authCheck, rateLimited, validateTwilioWebhook, type RateKind } from './auth';
+import {
+  buildPostPurchaseUpsell,
+  createDepositPatchReceipt,
+  verifyStripeWebhookSignature,
+} from './stripe';
 // Leg E (P1): strongly-consistent single writer — one Durable Object per
 // record key. See src/single-writer.ts for the design (DO vs D1) and the
 // audit §3 finding: the guard alone does NOT close the race (KV lag makes
@@ -39,6 +44,9 @@ interface Env {
   // Leg F: shared inbound bearer secret (dashboard Worker secret, never in
   // code). Required on every protected route — fail closed when unset.
   INBOUND_API_KEY?: string;
+  // Stripe webhook signing secret (`whsec_...`, set via `wrangler secret put`).
+  // Required on POST /webhooks/stripe — fail closed 503 when unset.
+  STRIPE_WEBHOOK_SECRET?: string;
   // Leg E (P1): Durable Object single writer — one DO per record key.
   // Optional in the type so unit tests / local dev without the binding run
   // in degraded KV-guard mode (see single-writer.ts); production ALWAYS
@@ -642,6 +650,7 @@ export default {
       const isVoiceCall = request.method === 'POST' && path === '/voice/call';
       const isVoiceStatus = request.method === 'GET' && path.startsWith('/voice/status/');
       const isWebhook = request.method === 'POST' && path === '/voice/inbound';
+      const isStripeWebhook = request.method === 'POST' && path === '/webhooks/stripe';
       const isMasteryEval = request.method === 'POST' && path === '/mastery/evaluate';
       const isSeed = request.method === 'POST' && path === '/closes/seed-001';
       const isCreate = request.method === 'POST' && path === '/closes';
@@ -653,7 +662,7 @@ export default {
       // DreamConnect forwards env.INBOUND_API_KEY on the sibling POST.
       const isHandoff = request.method === 'POST' && path === '/handoff';
       const needsAuth = isVoiceCall || isVoiceStatus || isMasteryEval || isSeed || isCreate || isCloseWrite || isCloseRead || isHandoff;
-      const kind: RateKind = isVoiceCall ? 'voice' : isWebhook ? 'webhook' : isCloseRead || isVoiceStatus ? 'read' : needsAuth ? 'mutation' : 'read';
+      const kind: RateKind = isVoiceCall ? 'voice' : (isWebhook || isStripeWebhook) ? 'webhook' : isCloseRead || isVoiceStatus ? 'read' : needsAuth ? 'mutation' : 'read';
       const limited = rateLimited(request, kind);
       if (limited) return limited;
       if (needsAuth) {
@@ -666,7 +675,205 @@ export default {
         return new Response(UI_HTML, { headers: { 'content-type': 'text/html; charset=utf-8' } });
       }
       if (request.method === 'GET' && path === '/health') {
-        return json({ ok: true, service: 'dreamclose', version: '0.1', receiptVersion: RECEIPT_VERSION, authConfigured: Boolean(env.INBOUND_API_KEY) });
+        return json({
+          ok: true,
+          service: 'dreamclose',
+          version: '0.1',
+          receiptVersion: RECEIPT_VERSION,
+          authConfigured: Boolean(env.INBOUND_API_KEY),
+          stripeWebhookConfigured: Boolean(env.STRIPE_WEBHOOK_SECRET),
+        });
+      }
+
+      // --- Stripe signature-verified deposit webhook ----------------------
+      if (request.method === 'POST' && path === '/webhooks/stripe') {
+        const rawBody = await request.text();
+        const sigCheck = await verifyStripeWebhookSignature(
+          rawBody,
+          request.headers.get('Stripe-Signature'),
+          env.STRIPE_WEBHOOK_SECRET,
+        );
+        if (!sigCheck.ok) {
+          return err(sigCheck.error, sigCheck.status, { detail: sigCheck.detail });
+        }
+
+        let event: Record<string, unknown>;
+        try {
+          const parsed = JSON.parse(rawBody) as unknown;
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            return err('invalid-stripe-payload', 400);
+          }
+          event = parsed as Record<string, unknown>;
+        } catch {
+          return err('invalid-stripe-payload', 400);
+        }
+
+        const eventId = typeof event.id === 'string' ? event.id.trim() : '';
+        if (!eventId) return err('missing-stripe-event-id', 400);
+        if (event.type !== 'checkout.session.completed') {
+          return err('unsupported-stripe-event-type', 400, { eventType: event.type ?? null });
+        }
+
+        const dataObj = (event.data as Record<string, unknown> | undefined)?.object as Record<string, unknown> | undefined;
+        if (!dataObj || typeof dataObj !== 'object') {
+          return err('missing-checkout-session', 400);
+        }
+        if (dataObj.payment_status !== undefined && dataObj.payment_status !== 'paid') {
+          return err('stripe-session-not-paid', 400, { paymentStatus: dataObj.payment_status });
+        }
+
+        const metadata = (dataObj.metadata && typeof dataObj.metadata === 'object'
+          ? (dataObj.metadata as Record<string, unknown>)
+          : {}) as Record<string, unknown>;
+        const rawCloseId = metadata.closeId ?? metadata.close_id ?? dataObj.client_reference_id;
+        const closeId = typeof rawCloseId === 'string' ? rawCloseId.trim() : '';
+        if (!closeId) return err('missing-close-id', 400);
+
+        const rawWhich = metadata.which ?? metadata.deposit ?? metadata.deposit_which;
+        const parsedWhich = typeof rawWhich === 'number' ? rawWhich : Number(rawWhich);
+        if (parsedWhich !== 1 && parsedWhich !== 2) {
+          return err('invalid-deposit-which', 400, { detail: 'metadata.which must be 1 or 2' });
+        }
+        const which: 1 | 2 = parsedWhich;
+
+        const currency = typeof dataObj.currency === 'string' ? dataObj.currency.trim().toLowerCase() : '';
+        if (currency !== 'usd') {
+          return err('currency-mismatch', 400, { expectedCurrency: 'usd', receivedCurrency: currency || null });
+        }
+
+        const amountTotalCents = dataObj.amount_total;
+        if (typeof amountTotalCents !== 'number' || !Number.isSafeInteger(amountTotalCents) || amountTotalCents <= 0) {
+          return err('invalid-amount-total', 400, { detail: 'checkout session amount_total must be a positive integer in cents' });
+        }
+
+        const sessionId = typeof dataObj.id === 'string' && dataObj.id.trim() ? dataObj.id.trim() : null;
+        const eventKey = `stripe_event:${eventId}`;
+
+        // Fast-path replay check before touching close state.
+        const existingEventRaw = (await readRecord(env, eventKey)) ?? (await env.KV.get(eventKey));
+        if (existingEventRaw !== null) {
+          return err('stripe-event-replayed', 409, { eventId });
+        }
+
+        // Serialize replay guard through SingleWriter DO so concurrent duplicate deliveries cannot double-write.
+        const eventLock = await acquireRecord(env, eventKey);
+        if (!eventLock) {
+          return err('stripe-event-in-flight', 409, { eventId });
+        }
+        try {
+          if (eventLock.value !== null) {
+            return err('stripe-event-replayed', 409, { eventId });
+          }
+
+          return await mutateClose(env, closeId, host, async (state, host) => {
+            const expectedDollars = which === 1 ? state.deposit1Amount : state.deposit2Amount;
+            const expectedCents = Math.round(expectedDollars * 100);
+            if (amountTotalCents !== expectedCents) {
+              return {
+                error: err('amount-mismatch', 400, {
+                  detail: `amount_total (${amountTotalCents} cents) does not match deposit ${which} ($${expectedDollars} = ${expectedCents} cents)`,
+                  expectedCents,
+                  receivedCents: amountTotalCents,
+                  currency: 'usd',
+                }),
+              };
+            }
+
+            const depKey = String(which) as '1' | '2';
+            if (state.deposits[depKey] !== null) {
+              if (state.deposits[depKey]!.reference === eventId) {
+                return { error: err('stripe-event-replayed', 409, { eventId, closeId, which }) };
+              }
+              return { error: err(`deposit ${which} already recorded`, 409, { closeId, which }) };
+            }
+
+            const parentDigest = state.headDigest;
+            const upsell = buildPostPurchaseUpsell(which, closeId);
+            const envlp = await appendEnvelope(
+              env,
+              state,
+              host,
+              'close.deposit',
+              {
+                which,
+                amount: expectedDollars,
+                amountCents: amountTotalCents,
+                currency: 'usd',
+                reference: eventId,
+                source: 'stripe_webhook',
+                stripeEventId: eventId,
+                stripeSessionId: sessionId,
+                signatureVerified: true,
+              },
+              {
+                closeId,
+                which,
+                amount: expectedDollars,
+                currency: 'usd',
+                stripeEventId: eventId,
+                upsellUrl: upsell.url,
+              },
+            );
+
+            const depositReceipt = await createDepositPatchReceipt({
+              closeId,
+              which,
+              amount: expectedDollars,
+              amountCents: amountTotalCents,
+              currency: 'usd',
+              stripeEventId: eventId,
+              stripeSessionId: sessionId,
+              envelopeDigest: envlp.envelopeDigest,
+              priorDigest: parentDigest,
+              issuedAt: envlp.timestamp,
+            });
+
+            state.deposits[depKey] = {
+              amount: expectedDollars,
+              reference: eventId,
+              digest: envlp.envelopeDigest,
+              at: envlp.timestamp,
+            };
+
+            return {
+              state,
+              parentDigest,
+              envlp,
+              afterSave: async () => {
+                const replayRecord = JSON.stringify({
+                  eventId,
+                  closeId,
+                  which,
+                  amount: expectedDollars,
+                  amountCents: amountTotalCents,
+                  currency: 'usd',
+                  stripeSessionId: sessionId,
+                  envelopeDigest: envlp.envelopeDigest,
+                  depositReceiptId: depositReceipt.receipt_id,
+                  upsell,
+                  recordedAt: envlp.timestamp,
+                });
+                await commitRecord(env, eventLock.stub, eventKey, eventLock.lease, replayRecord);
+              },
+              buildResponse: async (s) =>
+                json({
+                  ok: true,
+                  eventId,
+                  closeId,
+                  which,
+                  amount: expectedDollars,
+                  amountCents: amountTotalCents,
+                  currency: 'usd',
+                  close: closePublicView(s, await loadEnvelopes(env, s)),
+                  receipt: envlp,
+                  depositReceipt,
+                  upsell,
+                }),
+            };
+          });
+        } finally {
+          await releaseRecord(env, eventLock.stub, eventKey, eventLock.lease);
+        }
       }
 
       // --- Mastery ---
